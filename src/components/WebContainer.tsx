@@ -9,7 +9,23 @@ import {
 } from 'react';
 import './WebContainer.css';
 
-type RenderStatus = 'idle' | 'rendering' | 'ready' | 'error';
+type RenderStatus = 'idle' | 'loading' | 'rendering' | 'ready' | 'error';
+
+export type WebContainerResourceKind =
+  | 'document'
+  | 'stylesheet'
+  | 'script'
+  | 'image'
+  | 'media'
+  | 'font'
+  | 'anchor'
+  | 'form'
+  | 'other';
+
+export type WebContainerResourceUrlTransformer = (
+  absoluteUrl: string,
+  kind: WebContainerResourceKind,
+) => string;
 
 interface ScriptDescriptor {
   content: string;
@@ -25,20 +41,31 @@ export interface ParsedLlmHtml {
   scripts: ScriptDescriptor[];
   title: string;
   sourceHtml: string;
+  stylesheetsParsed: number;
+  externalStylesheets: number;
 }
 
 export interface WebContainerRenderMeta {
   title: string;
   renderedAt: number;
   scriptsExecuted: number;
+  scriptErrors: number;
+  scriptsParsed: number;
+  externalScripts: number;
+  stylesheetsParsed: number;
+  externalStylesheets: number;
   sanitized: boolean;
   sourceLength: number;
+  sourceUrl?: string;
 }
 
 export interface WebContainerProps {
-  html: string;
+  html?: string;
+  src?: string;
   title?: string;
   baseUrl?: string;
+  proxyEndpoint?: string;
+  transformResourceUrl?: WebContainerResourceUrlTransformer;
   className?: string;
   style?: CSSProperties;
   minHeight?: number | string;
@@ -50,7 +77,8 @@ export interface WebContainerProps {
   onError?: (error: Error) => void;
 }
 
-const DEFAULT_EMPTY_STATE = '传入 LLM 返回的 HTML 后会在这里渲染。';
+const DEFAULT_EMPTY_STATE = '传入 LLM 返回的 HTML 或远程 URL 后会在这里渲染。';
+const DEFAULT_PROXY_ENDPOINT = '/__webcontainer_proxy';
 
 const SHADOW_BASE_STYLES = `
   :host {
@@ -87,13 +115,17 @@ const SHADOW_BASE_STYLES = `
 
 const SANITIZE_CONFIG = {
   USE_PROFILES: { html: true, svg: true, svgFilters: true, mathMl: true },
-  ADD_TAGS: ['style'],
+  ADD_TAGS: ['style', 'link'],
   ADD_ATTR: [
     'aria-label',
     'aria-labelledby',
     'aria-describedby',
+    'as',
+    'href',
+    'media',
     'target',
     'rel',
+    'type',
     'loading',
     'decoding',
     'fetchpriority',
@@ -102,7 +134,7 @@ const SANITIZE_CONFIG = {
   FORBID_ATTR: ['srcdoc'],
 } satisfies Config;
 
-const RESOURCE_ATTRIBUTES = ['src', 'href', 'poster'] as const;
+const RESOURCE_ATTRIBUTES = ['src', 'href', 'poster', 'action'] as const;
 
 export function extractHtmlFromLlmResponse(input: string): string {
   const trimmed = input.trim();
@@ -128,7 +160,11 @@ export function extractHtmlFromLlmResponse(input: string): string {
   return trimmed;
 }
 
-export function parseLlmHtml(input: string, baseUrl?: string): ParsedLlmHtml {
+export function parseLlmHtml(
+  input: string,
+  baseUrl?: string,
+  transformResourceUrl?: WebContainerResourceUrlTransformer,
+): ParsedLlmHtml {
   const sourceHtml = extractHtmlFromLlmResponse(input);
 
   if (typeof DOMParser === 'undefined') {
@@ -138,6 +174,8 @@ export function parseLlmHtml(input: string, baseUrl?: string): ParsedLlmHtml {
       scripts: [],
       sourceHtml,
       title: '',
+      stylesheetsParsed: 0,
+      externalStylesheets: 0,
     };
   }
 
@@ -145,8 +183,12 @@ export function parseLlmHtml(input: string, baseUrl?: string): ParsedLlmHtml {
   const parsedDocument = parser.parseFromString(sourceHtml, 'text/html');
 
   if (baseUrl) {
-    rewriteRelativeUrls(parsedDocument, baseUrl);
+    rewriteRelativeUrls(parsedDocument, baseUrl, transformResourceUrl);
   }
+
+  parsedDocument
+    .querySelectorAll('[integrity]')
+    .forEach((element) => element.removeAttribute('integrity'));
 
   const scripts = Array.from(parsedDocument.querySelectorAll('script')).map((script) => ({
     content: script.textContent ?? '',
@@ -159,6 +201,12 @@ export function parseLlmHtml(input: string, baseUrl?: string): ParsedLlmHtml {
   parsedDocument.querySelectorAll('script').forEach((script) => script.remove());
 
   const title = parsedDocument.querySelector('title')?.textContent?.trim() ?? '';
+  const stylesheetNodes = Array.from(
+    parsedDocument.head.querySelectorAll('style, link[rel~="stylesheet"]'),
+  );
+  const externalStylesheets = stylesheetNodes.filter(
+    (node) => node instanceof HTMLLinkElement && Boolean(node.href),
+  ).length;
   const headHtml = Array.from(
     parsedDocument.head.querySelectorAll('style, link[rel~="stylesheet"]'),
   )
@@ -171,13 +219,18 @@ export function parseLlmHtml(input: string, baseUrl?: string): ParsedLlmHtml {
     scripts,
     sourceHtml,
     title,
+    stylesheetsParsed: stylesheetNodes.length,
+    externalStylesheets,
   };
 }
 
 export function WebContainer({
-  html,
+  html = '',
+  src,
   title,
   baseUrl,
+  proxyEndpoint = DEFAULT_PROXY_ENDPOINT,
+  transformResourceUrl,
   className,
   style,
   minHeight = 360,
@@ -212,11 +265,12 @@ export function WebContainer({
       return;
     }
 
-    const source = html.trim();
+    const inlineSource = html.trim();
+    const sourceUrl = src ? normalizeHttpUrl(src) : undefined;
     const shadowRoot = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
     clearShadowRoot(shadowRoot);
 
-    if (!source) {
+    if (!inlineSource && !sourceUrl) {
       setStatus('idle');
       setErrorMessage('');
       setRenderTitle(title ?? 'LLM HTML');
@@ -227,10 +281,26 @@ export function WebContainer({
 
     const render = async () => {
       try {
-        setStatus('rendering');
+        setStatus(sourceUrl ? 'loading' : 'rendering');
         setErrorMessage('');
 
-        const parsed = parseLlmHtml(source, baseUrl);
+        const loaded = sourceUrl
+          ? await loadRemoteHtml(sourceUrl, proxyEndpoint)
+          : { html: inlineSource, finalUrl: baseUrl };
+
+        if (disposed) {
+          return;
+        }
+
+        setStatus('rendering');
+
+        const resourceUrlTransformer =
+          transformResourceUrl ??
+          (proxyEndpoint
+            ? createProxyResourceTransformer(proxyEndpoint)
+            : undefined);
+        const resolvedBaseUrl = loaded.finalUrl ?? baseUrl;
+        const parsed = parseLlmHtml(loaded.html, resolvedBaseUrl, resourceUrlTransformer);
         const resolvedTitle = (title ?? parsed.title) || 'LLM HTML';
         const headHtml = sanitize ? sanitizeHtml(parsed.headHtml) : parsed.headHtml;
         const bodyHtml = sanitize ? sanitizeHtml(parsed.bodyHtml) : parsed.bodyHtml;
@@ -253,9 +323,9 @@ export function WebContainer({
         shadowRoot.appendChild(documentRoot);
 
         const shouldRunScripts = allowScripts && !sanitize;
-        const scriptsExecuted = shouldRunScripts
+        const scriptResult = shouldRunScripts
           ? await executeScripts(parsed.scripts, shadowRoot)
-          : 0;
+          : { executed: 0, errors: 0 };
 
         if (disposed) {
           return;
@@ -266,9 +336,15 @@ export function WebContainer({
         onReady?.({
           title: resolvedTitle,
           renderedAt: Date.now(),
-          scriptsExecuted,
+          scriptsExecuted: scriptResult.executed,
+          scriptErrors: scriptResult.errors,
+          scriptsParsed: parsed.scripts.length,
+          externalScripts: parsed.scripts.filter((script) => script.src).length,
+          stylesheetsParsed: parsed.stylesheetsParsed,
+          externalStylesheets: parsed.externalStylesheets,
           sanitized: sanitize,
           sourceLength: parsed.sourceHtml.length,
+          sourceUrl: loaded.finalUrl,
         });
       } catch (error) {
         if (disposed) {
@@ -288,7 +364,18 @@ export function WebContainer({
     return () => {
       disposed = true;
     };
-  }, [allowScripts, baseUrl, html, onError, onReady, sanitize, title]);
+  }, [
+    allowScripts,
+    baseUrl,
+    html,
+    onError,
+    onReady,
+    proxyEndpoint,
+    sanitize,
+    src,
+    title,
+    transformResourceUrl,
+  ]);
 
   return (
     <section className={rootClassName} style={containerStyle}>
@@ -304,13 +391,13 @@ export function WebContainer({
         </header>
       ) : null}
 
-      {!html.trim() ? <div className="web-container__empty">{emptyState}</div> : null}
+      {!html.trim() && !src?.trim() ? <div className="web-container__empty">{emptyState}</div> : null}
       {status === 'error' ? <div className="web-container__error">{errorMessage}</div> : null}
       <div
         ref={hostRef}
         className="web-container__host"
         aria-live="polite"
-        hidden={!html.trim() || status === 'error'}
+        hidden={(!html.trim() && !src?.trim()) || status === 'error'}
       />
     </section>
   );
@@ -322,6 +409,54 @@ function sanitizeHtml(markup: string) {
   }
 
   return DOMPurify.sanitize(markup, SANITIZE_CONFIG) as string;
+}
+
+async function loadRemoteHtml(sourceUrl: string, proxyEndpoint: string) {
+  const requestUrl = proxyEndpoint
+    ? createProxyUrl(sourceUrl, proxyEndpoint)
+    : sourceUrl;
+
+  const response = await fetch(requestUrl, {
+    headers: {
+      Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error(`Remote HTML load failed: ${response.status} ${response.statusText}`);
+  }
+
+  return {
+    html: await response.text(),
+    finalUrl: response.headers.get('x-web-container-final-url') ?? sourceUrl,
+  };
+}
+
+export function createProxyUrl(targetUrl: string, proxyEndpoint = DEFAULT_PROXY_ENDPOINT) {
+  return `${proxyEndpoint}?url=${encodeURIComponent(targetUrl)}`;
+}
+
+function createProxyResourceTransformer(proxyEndpoint: string): WebContainerResourceUrlTransformer {
+  return (absoluteUrl, kind) => {
+    if (kind === 'anchor' || kind === 'form') {
+      return absoluteUrl;
+    }
+
+    return createProxyUrl(absoluteUrl, proxyEndpoint);
+  };
+}
+
+function normalizeHttpUrl(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return '';
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  return `https://${trimmed}`;
 }
 
 function appendBaseStyles(shadowRoot: ShadowRoot) {
@@ -348,25 +483,31 @@ function clearShadowRoot(shadowRoot: ShadowRoot) {
 
 async function executeScripts(scripts: ScriptDescriptor[], shadowRoot: ShadowRoot) {
   let executed = 0;
+  let errors = 0;
 
   for (const scriptDescriptor of scripts) {
     if (!isExecutableScriptType(scriptDescriptor.type)) {
       continue;
     }
 
-    const code = scriptDescriptor.src
-      ? await fetchScript(scriptDescriptor.src)
-      : scriptDescriptor.content;
+    try {
+      const code = scriptDescriptor.src
+        ? await fetchScript(scriptDescriptor.src)
+        : scriptDescriptor.content;
 
-    if (!code.trim()) {
-      continue;
+      if (!code.trim()) {
+        continue;
+      }
+
+      runScopedScript(code, shadowRoot);
+      executed += 1;
+    } catch (error) {
+      errors += 1;
+      console.warn('WebContainer script execution skipped:', error);
     }
-
-    runScopedScript(code, shadowRoot);
-    executed += 1;
   }
 
-  return executed;
+  return { executed, errors };
 }
 
 async function fetchScript(src: string) {
@@ -410,6 +551,37 @@ function createScopedDocument(shadowRoot: ShadowRoot, currentScript: HTMLScriptE
         return (id: string) => shadowRoot.querySelector(`#${CSS.escape(id)}`);
       }
 
+      if (property === 'getElementsByTagName') {
+        return (tagName: string) => {
+          const normalizedTagName = tagName.toLowerCase();
+          if (normalizedTagName === 'body') {
+            return [shadowRoot.querySelector('.web-container-document')].filter(Boolean);
+          }
+
+          if (normalizedTagName === 'head') {
+            return [shadowRoot];
+          }
+
+          return shadowRoot.querySelectorAll(tagName);
+        };
+      }
+
+      if (property === 'body') {
+        return shadowRoot.querySelector('.web-container-document');
+      }
+
+      if (property === 'head') {
+        return shadowRoot;
+      }
+
+      if (property === 'documentElement') {
+        return shadowRoot.querySelector('.web-container-shadow-root');
+      }
+
+      if (property === 'write' || property === 'writeln') {
+        return (markup: string) => appendHtmlFragment(shadowRoot, markup);
+      }
+
       const value = Reflect.get(target, property, receiver);
       return typeof value === 'function' ? value.bind(target) : value;
     },
@@ -426,7 +598,11 @@ function isExecutableScriptType(type: string | null) {
   );
 }
 
-function rewriteRelativeUrls(parsedDocument: Document, baseUrl: string) {
+function rewriteRelativeUrls(
+  parsedDocument: Document,
+  baseUrl: string,
+  transformResourceUrl?: WebContainerResourceUrlTransformer,
+) {
   const base = new URL(baseUrl, window.location.href);
 
   parsedDocument.querySelectorAll<HTMLElement>('*').forEach((element) => {
@@ -436,26 +612,33 @@ function rewriteRelativeUrls(parsedDocument: Document, baseUrl: string) {
         return;
       }
 
-      element.setAttribute(attribute, new URL(value, base).toString());
+      element.setAttribute(
+        attribute,
+        resolveResourceUrl(value, base, getResourceKind(element, attribute), transformResourceUrl),
+      );
     });
 
     const srcset = element.getAttribute('srcset');
     if (srcset) {
-      element.setAttribute('srcset', rewriteSrcset(srcset, base));
+      element.setAttribute('srcset', rewriteSrcset(srcset, base, transformResourceUrl));
     }
 
     const inlineStyle = element.getAttribute('style');
     if (inlineStyle) {
-      element.setAttribute('style', rewriteCssUrls(inlineStyle, base));
+      element.setAttribute('style', rewriteCssUrls(inlineStyle, base, transformResourceUrl));
     }
   });
 
   parsedDocument.querySelectorAll('style').forEach((style) => {
-    style.textContent = rewriteCssUrls(style.textContent ?? '', base);
+    style.textContent = rewriteCssUrls(style.textContent ?? '', base, transformResourceUrl);
   });
 }
 
-function rewriteSrcset(srcset: string, base: URL) {
+function rewriteSrcset(
+  srcset: string,
+  base: URL,
+  transformResourceUrl?: WebContainerResourceUrlTransformer,
+) {
   return srcset
     .split(',')
     .map((candidate) => {
@@ -465,20 +648,114 @@ function rewriteSrcset(srcset: string, base: URL) {
         return candidate;
       }
 
-      return [new URL(url, base).toString(), ...descriptor].join(' ');
+      return [resolveResourceUrl(url, base, 'image', transformResourceUrl), ...descriptor].join(' ');
     })
     .join(', ');
 }
 
-function rewriteCssUrls(cssText: string, base: URL) {
-  return cssText.replace(/url\((['"]?)(.*?)\1\)/g, (match, quote: string, rawUrl: string) => {
-    const url = rawUrl.trim();
-    if (!url || shouldSkipUrl(url)) {
-      return match;
+function rewriteCssUrls(
+  cssText: string,
+  base: URL,
+  transformResourceUrl?: WebContainerResourceUrlTransformer,
+) {
+  return cssText
+    .replace(
+      /@import\s+(?:url\(\s*)?(['"]?)([^'")\s;]+)\1\s*\)?/g,
+      (match, quote: string, rawUrl: string) => {
+        const url = rawUrl.trim();
+        if (!url || shouldSkipUrl(url)) {
+          return match;
+        }
+
+        return match.replace(
+          rawUrl,
+          resolveResourceUrl(url, base, 'stylesheet', transformResourceUrl),
+        );
+      },
+    )
+    .replace(/url\((['"]?)(.*?)\1\)/g, (match, quote: string, rawUrl: string) => {
+      const url = rawUrl.trim();
+      if (!url || shouldSkipUrl(url)) {
+        return match;
+      }
+
+      return `url(${quote}${resolveResourceUrl(
+        url,
+        base,
+        getCssResourceKind(url),
+        transformResourceUrl,
+      )}${quote})`;
+    });
+}
+
+function resolveResourceUrl(
+  value: string,
+  base: URL,
+  kind: WebContainerResourceKind,
+  transformResourceUrl?: WebContainerResourceUrlTransformer,
+) {
+  const absoluteUrl = new URL(value, base).toString();
+  return transformResourceUrl ? transformResourceUrl(absoluteUrl, kind) : absoluteUrl;
+}
+
+function getResourceKind(
+  element: HTMLElement,
+  attribute: (typeof RESOURCE_ATTRIBUTES)[number],
+): WebContainerResourceKind {
+  const tagName = element.tagName.toLowerCase();
+  const rel = element.getAttribute('rel')?.toLowerCase() ?? '';
+
+  if (attribute === 'action') {
+    return 'form';
+  }
+
+  if (attribute === 'poster') {
+    return 'image';
+  }
+
+  if (attribute === 'src') {
+    if (tagName === 'script') {
+      return 'script';
     }
 
-    return `url(${quote}${new URL(url, base).toString()}${quote})`;
-  });
+    if (tagName === 'img' || tagName === 'image') {
+      return 'image';
+    }
+
+    if (tagName === 'video' || tagName === 'audio' || tagName === 'source') {
+      return 'media';
+    }
+
+    return 'other';
+  }
+
+  if (tagName === 'a' || tagName === 'area') {
+    return 'anchor';
+  }
+
+  if (tagName === 'link' && rel.includes('stylesheet')) {
+    return 'stylesheet';
+  }
+
+  if (tagName === 'link' && /(icon|apple-touch-icon)/.test(rel)) {
+    return 'image';
+  }
+
+  return 'other';
+}
+
+function getCssResourceKind(url: string): WebContainerResourceKind {
+  const path = url.split(/[?#]/)[0]?.toLowerCase() ?? '';
+
+  if (/\.(woff2?|ttf|otf|eot)$/.test(path)) {
+    return 'font';
+  }
+
+  if (/\.css$/.test(path)) {
+    return 'stylesheet';
+  }
+
+  return 'image';
 }
 
 function shouldSkipUrl(value: string) {
@@ -507,6 +784,8 @@ function statusLabel(status: RenderStatus) {
   switch (status) {
     case 'idle':
       return '待加载';
+    case 'loading':
+      return '加载中';
     case 'rendering':
       return '解析中';
     case 'ready':

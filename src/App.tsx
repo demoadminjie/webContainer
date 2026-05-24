@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import { WebContainer, type WebContainerRenderMeta } from './components/WebContainer';
 
+const BAIDU_URL = 'https://www.baidu.com/';
+
 const SAMPLE_RESPONSE = `下面是一个可以直接渲染的 HTML 片段：
 
 \`\`\`html
@@ -9,59 +11,14 @@ const SAMPLE_RESPONSE = `下面是一个可以直接渲染的 HTML 片段：
   <head>
     <title>订单履约看板</title>
     <style>
-      body {
-        margin: 0;
-        background: #fffaf0;
-        color: #1f2933;
-      }
-
-      .llm-card {
-        min-height: 100%;
-        padding: 32px;
-        font-family: "Avenir Next", "Segoe UI", sans-serif;
-      }
-
-      .llm-card h1 {
-        margin: 0 0 8px;
-        font-size: 32px;
-        letter-spacing: 0;
-      }
-
-      .llm-grid {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 12px;
-        margin: 24px 0;
-      }
-
-      .llm-metric {
-        border: 1px solid #1f2933;
-        border-radius: 6px;
-        padding: 16px;
-        background: #ffffff;
-      }
-
-      .llm-metric strong {
-        display: block;
-        margin-top: 4px;
-        font-size: 28px;
-      }
-
-      .llm-action {
-        border: 0;
-        border-radius: 6px;
-        padding: 10px 14px;
-        background: #0f766e;
-        color: white;
-        font-weight: 700;
-        cursor: pointer;
-      }
-
-      @media (max-width: 720px) {
-        .llm-grid {
-          grid-template-columns: 1fr;
-        }
-      }
+      body { margin: 0; background: #fffaf0; color: #1f2933; }
+      .llm-card { min-height: 100%; padding: 32px; font-family: "Avenir Next", "Segoe UI", sans-serif; }
+      .llm-card h1 { margin: 0 0 8px; font-size: 32px; letter-spacing: 0; }
+      .llm-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 24px 0; }
+      .llm-metric { border: 1px solid #1f2933; border-radius: 6px; padding: 16px; background: #ffffff; }
+      .llm-metric strong { display: block; margin-top: 4px; font-size: 28px; }
+      .llm-action { border: 0; border-radius: 6px; padding: 10px 14px; background: #0f766e; color: white; font-weight: 700; cursor: pointer; }
+      @media (max-width: 720px) { .llm-grid { grid-template-columns: 1fr; } }
     </style>
   </head>
   <body>
@@ -94,48 +51,93 @@ const FRAGMENT_RESPONSE = `<section style="padding: 28px; font-family: Georgia, 
   <ul>
     <li>默认清洗危险标签和事件属性</li>
     <li>样式被限制在 Shadow DOM 内</li>
-    <li>可通过 baseUrl 修正相对资源路径</li>
+    <li>远程资源可通过本地代理修正路径和跨域限制</li>
   </ul>
 </section>`;
 
+type SourceMode = 'remote' | 'inline';
+
 function App() {
+  const [mode, setMode] = useState<SourceMode>('remote');
   const [html, setHtml] = useState(SAMPLE_RESPONSE);
+  const [remoteUrl, setRemoteUrl] = useState(BAIDU_URL);
+  const [activeRemoteUrl, setActiveRemoteUrl] = useState(BAIDU_URL);
   const [sanitize, setSanitize] = useState(true);
   const [allowScripts, setAllowScripts] = useState(false);
   const [showChrome, setShowChrome] = useState(true);
   const [meta, setMeta] = useState<WebContainerRenderMeta | null>(null);
 
-  const sourceStats = useMemo(
-    () => `${html.length.toLocaleString('zh-CN')} 字符`,
-    [html.length],
-  );
+  const sourceStats = useMemo(() => {
+    if (mode === 'remote') {
+      return activeRemoteUrl.replace(/^https?:\/\//, '');
+    }
+
+    return `${html.length.toLocaleString('zh-CN')} 字符`;
+  }, [activeRemoteUrl, html.length, mode]);
+
+  const loadRemotePage = () => {
+    setMode('remote');
+    setMeta(null);
+    setActiveRemoteUrl(normalizeDisplayUrl(remoteUrl));
+  };
+
+  const loadInlineHtml = (nextHtml: string) => {
+    setMode('inline');
+    setMeta(null);
+    setHtml(nextHtml);
+  };
 
   return (
     <main className="app-shell">
       <section className="editor-panel">
         <header className="app-header">
           <div>
-            <p className="app-kicker">React Component</p>
+            <p className="app-kicker">Remote HTML Parser</p>
             <h1>WebContainer</h1>
           </div>
           <div className="app-header__meta">{sourceStats}</div>
         </header>
 
+        <section className="remote-loader" aria-label="远程页面加载">
+          <label htmlFor="remote-url">远程 URL</label>
+          <div className="remote-loader__row">
+            <input
+              id="remote-url"
+              value={remoteUrl}
+              onChange={(event) => setRemoteUrl(event.target.value)}
+              placeholder="https://www.baidu.com/"
+            />
+            <button type="button" onClick={loadRemotePage}>
+              加载页面
+            </button>
+          </div>
+          <p>
+            HTML、CSS、JS 和图片资源会经过本地代理；CSS 内部的 `url()` 与 `@import`
+            会继续改写到代理路径。
+          </p>
+        </section>
+
         <div className="button-row" aria-label="示例内容">
-          <button type="button" onClick={() => setHtml(SAMPLE_RESPONSE)}>
+          <button type="button" onClick={() => setRemoteUrl(BAIDU_URL)}>
+            填入百度
+          </button>
+          <button type="button" onClick={() => loadInlineHtml(SAMPLE_RESPONSE)}>
             完整 HTML
           </button>
-          <button type="button" onClick={() => setHtml(FRAGMENT_RESPONSE)}>
+          <button type="button" onClick={() => loadInlineHtml(FRAGMENT_RESPONSE)}>
             HTML 片段
           </button>
-          <button type="button" onClick={() => setHtml('')}>
+          <button type="button" onClick={() => loadInlineHtml('')}>
             清空
           </button>
         </div>
 
         <textarea
           value={html}
-          onChange={(event) => setHtml(event.target.value)}
+          onChange={(event) => {
+            setMode('inline');
+            setHtml(event.target.value);
+          }}
           spellCheck={false}
           aria-label="LLM 返回的 HTML 内容"
         />
@@ -168,13 +170,15 @@ function App() {
         </div>
 
         <p className="security-note">
-          脚本只有在关闭清洗并开启允许脚本时才会重放；这适合可信内容调试，不适合直接展示外部输入。
+          百度等真实站点会依赖大量全局脚本和安全策略；默认只解析并加载资源，脚本执行需要关闭清洗后显式开启。
         </p>
       </section>
 
       <section className="preview-panel" aria-label="WebContainer 渲染结果">
         <WebContainer
-          html={html}
+          key={`${mode}:${mode === 'remote' ? activeRemoteUrl : 'inline'}`}
+          html={mode === 'inline' ? html : undefined}
+          src={mode === 'remote' ? activeRemoteUrl : undefined}
           sanitize={sanitize}
           allowScripts={allowScripts}
           showChrome={showChrome}
@@ -185,7 +189,10 @@ function App() {
           {meta ? (
             <>
               <span>标题：{meta.title}</span>
-              <span>脚本：{meta.scriptsExecuted}</span>
+              <span>CSS：{meta.stylesheetsParsed} / 外部 {meta.externalStylesheets}</span>
+              <span>JS：{meta.scriptsParsed} / 外部 {meta.externalScripts}</span>
+              <span>执行：{meta.scriptsExecuted}</span>
+              <span>脚本错误：{meta.scriptErrors}</span>
               <span>{meta.sanitized ? '已清洗' : '未清洗'}</span>
             </>
           ) : (
@@ -195,6 +202,19 @@ function App() {
       </section>
     </main>
   );
+}
+
+function normalizeDisplayUrl(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return BAIDU_URL;
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  return `https://${trimmed}`;
 }
 
 export default App;
