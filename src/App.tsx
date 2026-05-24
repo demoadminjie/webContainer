@@ -181,6 +181,7 @@ function App() {
           src={mode === 'remote' ? activeRemoteUrl : undefined}
           sanitize={sanitize}
           allowScripts={allowScripts}
+          inlineExternalStylesheets
           showChrome={showChrome}
           minHeight="100%"
           onReady={setMeta}

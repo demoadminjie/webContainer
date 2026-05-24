@@ -66,6 +66,7 @@ export interface WebContainerProps {
   baseUrl?: string;
   proxyEndpoint?: string;
   transformResourceUrl?: WebContainerResourceUrlTransformer;
+  inlineExternalStylesheets?: boolean;
   className?: string;
   style?: CSSProperties;
   minHeight?: number | string;
@@ -202,7 +203,7 @@ export function parseLlmHtml(
 
   const title = parsedDocument.querySelector('title')?.textContent?.trim() ?? '';
   const stylesheetNodes = Array.from(
-    parsedDocument.head.querySelectorAll('style, link[rel~="stylesheet"]'),
+    parsedDocument.querySelectorAll('style, link[rel~="stylesheet"]'),
   );
   const externalStylesheets = stylesheetNodes.filter(
     (node) => node instanceof HTMLLinkElement && Boolean(node.href),
@@ -231,6 +232,7 @@ export function WebContainer({
   baseUrl,
   proxyEndpoint = DEFAULT_PROXY_ENDPOINT,
   transformResourceUrl,
+  inlineExternalStylesheets = true,
   className,
   style,
   minHeight = 360,
@@ -302,7 +304,10 @@ export function WebContainer({
         const resolvedBaseUrl = loaded.finalUrl ?? baseUrl;
         const parsed = parseLlmHtml(loaded.html, resolvedBaseUrl, resourceUrlTransformer);
         const resolvedTitle = (title ?? parsed.title) || 'LLM HTML';
-        const headHtml = sanitize ? sanitizeHtml(parsed.headHtml) : parsed.headHtml;
+        const resolvedHeadHtml = inlineExternalStylesheets
+          ? await inlineStylesheets(parsed.headHtml, resourceUrlTransformer)
+          : parsed.headHtml;
+        const headHtml = sanitize ? sanitizeHtml(resolvedHeadHtml) : resolvedHeadHtml;
         const bodyHtml = sanitize ? sanitizeHtml(parsed.bodyHtml) : parsed.bodyHtml;
 
         if (disposed) {
@@ -321,6 +326,10 @@ export function WebContainer({
         documentContent.innerHTML = bodyHtml;
         documentRoot.appendChild(documentContent);
         shadowRoot.appendChild(documentRoot);
+
+        if (inlineExternalStylesheets) {
+          await inlineStylesheetElements(shadowRoot, resourceUrlTransformer);
+        }
 
         const shouldRunScripts = allowScripts && !sanitize;
         const scriptResult = shouldRunScripts
@@ -375,6 +384,7 @@ export function WebContainer({
     src,
     title,
     transformResourceUrl,
+    inlineExternalStylesheets,
   ]);
 
   return (
@@ -433,7 +443,11 @@ async function loadRemoteHtml(sourceUrl: string, proxyEndpoint: string) {
 }
 
 export function createProxyUrl(targetUrl: string, proxyEndpoint = DEFAULT_PROXY_ENDPOINT) {
-  return `${proxyEndpoint}?url=${encodeURIComponent(targetUrl)}`;
+  const endpoint = proxyEndpoint.replace(/\/$/, '');
+  const url = new URL(targetUrl, window.location.href);
+  const scheme = url.protocol.replace(':', '');
+
+  return `${endpoint}/${scheme}/${url.host}${url.pathname}${url.search}${url.hash}`;
 }
 
 function createProxyResourceTransformer(proxyEndpoint: string): WebContainerResourceUrlTransformer {
@@ -473,6 +487,92 @@ function appendHtmlFragment(parent: ShadowRoot | HTMLElement, markup: string) {
   const template = document.createElement('template');
   template.innerHTML = markup;
   parent.appendChild(template.content.cloneNode(true));
+}
+
+async function inlineStylesheets(
+  headHtml: string,
+  transformResourceUrl?: WebContainerResourceUrlTransformer,
+) {
+  if (!headHtml.trim()) {
+    return '';
+  }
+
+  const template = document.createElement('template');
+  template.innerHTML = headHtml;
+  const stylesheetLinks = Array.from(
+    template.content.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"][href]'),
+  );
+
+  await Promise.all(
+    stylesheetLinks.map(async (link) => {
+      const href = link.getAttribute('href');
+      if (!href) {
+        return;
+      }
+
+      const sourceHref = link.getAttribute('data-web-container-source-href') ?? href;
+
+      try {
+        const response = await fetch(href, {
+          headers: { Accept: 'text/css,*/*;q=0.8' },
+        });
+
+        if (!response.ok) {
+          throw new Error(`Stylesheet load failed: ${response.status} ${response.statusText}`);
+        }
+
+        const css = await response.text();
+        const base = new URL(sourceHref, window.location.href);
+        const style = document.createElement('style');
+        style.setAttribute('data-web-container-source-href', sourceHref);
+        style.textContent = rewriteCssUrls(css, base, transformResourceUrl);
+        link.replaceWith(style);
+      } catch (error) {
+        console.warn('WebContainer stylesheet inline skipped:', error);
+      }
+    }),
+  );
+
+  const wrapper = document.createElement('div');
+  wrapper.appendChild(template.content.cloneNode(true));
+  return wrapper.innerHTML;
+}
+
+async function inlineStylesheetElements(
+  root: ParentNode,
+  transformResourceUrl?: WebContainerResourceUrlTransformer,
+) {
+  const links = Array.from(root.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"][href]'));
+
+  await Promise.all(
+    links.map(async (link) => {
+      const href = link.getAttribute('href');
+      if (!href) {
+        return;
+      }
+
+      const sourceHref = link.getAttribute('data-web-container-source-href') ?? href;
+
+      try {
+        const response = await fetch(href, {
+          headers: { Accept: 'text/css,*/*;q=0.8' },
+        });
+
+        if (!response.ok) {
+          throw new Error(`Stylesheet load failed: ${response.status} ${response.statusText}`);
+        }
+
+        const css = await response.text();
+        const base = new URL(sourceHref, window.location.href);
+        const style = document.createElement('style');
+        style.setAttribute('data-web-container-source-href', sourceHref);
+        style.textContent = rewriteCssUrls(css, base, transformResourceUrl);
+        link.replaceWith(style);
+      } catch (error) {
+        console.warn('WebContainer stylesheet inline skipped:', error);
+      }
+    }),
+  );
 }
 
 function clearShadowRoot(shadowRoot: ShadowRoot) {
@@ -612,9 +712,15 @@ function rewriteRelativeUrls(
         return;
       }
 
+      const kind = getResourceKind(element, attribute);
+      const absoluteUrl = new URL(value, base).toString();
+      if (kind === 'stylesheet') {
+        element.setAttribute('data-web-container-source-href', absoluteUrl);
+      }
+
       element.setAttribute(
         attribute,
-        resolveResourceUrl(value, base, getResourceKind(element, attribute), transformResourceUrl),
+        transformResourceUrl ? transformResourceUrl(absoluteUrl, kind) : absoluteUrl,
       );
     });
 

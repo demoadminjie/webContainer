@@ -36,7 +36,8 @@ function webContainerProxyPlugin(): Plugin {
 }
 
 function isProxyRequest(req: IncomingMessage) {
-  return getLocalRequestUrl(req).pathname === PROXY_PATH;
+  return getLocalRequestUrl(req).pathname.startsWith(`${PROXY_PATH}/`)
+    || getLocalRequestUrl(req).pathname === PROXY_PATH;
 }
 
 async function handleProxyRequest(req: IncomingMessage, res: ServerResponse) {
@@ -48,11 +49,9 @@ async function handleProxyRequest(req: IncomingMessage, res: ServerResponse) {
   }
 
   try {
-    const localUrl = getLocalRequestUrl(req);
-    const target = localUrl.searchParams.get('url');
-
+    const target = parseProxyTarget(req);
     if (!target) {
-      sendText(res, 400, 'Missing url query parameter');
+      sendText(res, 400, 'Missing or invalid proxy target');
       return;
     }
 
@@ -64,6 +63,7 @@ async function handleProxyRequest(req: IncomingMessage, res: ServerResponse) {
 
     const upstream = await fetch(targetUrl, {
       redirect: 'follow',
+      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
       headers: {
         Accept: req.headers.accept ?? '*/*',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -75,30 +75,42 @@ async function handleProxyRequest(req: IncomingMessage, res: ServerResponse) {
 
     const finalUrl = upstream.url || targetUrl.toString();
     const contentType = upstream.headers.get('content-type') ?? guessContentType(finalUrl);
-    const isCss = contentType.includes('text/css') || /\.css(?:[?#]|$)/i.test(finalUrl);
 
     writeCorsHeaders(res);
     res.statusCode = upstream.status;
     res.setHeader('x-web-container-final-url', finalUrl);
     res.setHeader('cache-control', 'public, max-age=300');
+    res.setHeader('content-type', contentType);
 
-    if (isCss) {
-      const css = await upstream.text();
-      const rewrittenCss = rewriteCssForProxy(css, finalUrl);
-      res.setHeader('content-type', contentType || 'text/css; charset=utf-8');
-      res.setHeader('content-length', Buffer.byteLength(rewrittenCss));
-      res.end(rewrittenCss);
+    if (req.method === 'HEAD') {
+      res.end();
       return;
     }
 
     const body = Buffer.from(await upstream.arrayBuffer());
-    res.setHeader('content-type', contentType);
     res.setHeader('content-length', body.length);
     res.end(body);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Proxy request failed';
     sendText(res, 502, message);
   }
+}
+
+function parseProxyTarget(req: IncomingMessage) {
+  const localUrl = getLocalRequestUrl(req);
+
+  if (localUrl.pathname === PROXY_PATH) {
+    return localUrl.searchParams.get('url');
+  }
+
+  const rest = localUrl.pathname.slice(`${PROXY_PATH}/`.length);
+  const [scheme, host, ...pathParts] = rest.split('/');
+  if (!scheme || !host || !['http', 'https'].includes(scheme)) {
+    return null;
+  }
+
+  const path = `/${pathParts.join('/')}`;
+  return `${scheme}://${host}${path}${localUrl.search}`;
 }
 
 function getLocalRequestUrl(req: IncomingMessage) {
@@ -117,6 +129,7 @@ function writeCorsHeaders(res: ServerResponse) {
   res.setHeader('access-control-allow-origin', '*');
   res.setHeader('access-control-allow-methods', 'GET,HEAD,OPTIONS');
   res.setHeader('access-control-allow-headers', 'content-type,accept');
+  res.setHeader('access-control-expose-headers', 'x-web-container-final-url,content-type');
 }
 
 function guessContentType(url: string) {
@@ -128,51 +141,13 @@ function guessContentType(url: string) {
     return 'text/css; charset=utf-8';
   }
 
-  if (/\.(png|jpe?g|gif|webp|svg|ico)(?:[?#]|$)/i.test(url)) {
+  if (/\.svg(?:[?#]|$)/i.test(url)) {
+    return 'image/svg+xml';
+  }
+
+  if (/\.(png|jpe?g|gif|webp|ico)(?:[?#]|$)/i.test(url)) {
     return 'image/*';
   }
 
   return 'application/octet-stream';
-}
-
-function rewriteCssForProxy(cssText: string, baseUrl: string) {
-  const base = new URL(baseUrl);
-
-  return cssText
-    .replace(
-      /@import\s+(?:url\(\s*)?(['"]?)([^'")\s;]+)\1\s*\)?/g,
-      (match, quote: string, rawUrl: string) => {
-        const url = rawUrl.trim();
-        if (shouldSkipUrl(url)) {
-          return match;
-        }
-
-        return match.replace(rawUrl, toProxyUrl(url, base));
-      },
-    )
-    .replace(/url\((['"]?)(.*?)\1\)/g, (match, quote: string, rawUrl: string) => {
-      const url = rawUrl.trim();
-      if (shouldSkipUrl(url)) {
-        return match;
-      }
-
-      return `url(${quote}${toProxyUrl(url, base)}${quote})`;
-    });
-}
-
-function toProxyUrl(rawUrl: string, base: URL) {
-  return `${PROXY_PATH}?url=${encodeURIComponent(new URL(rawUrl, base).toString())}`;
-}
-
-function shouldSkipUrl(value: string) {
-  const normalized = value.trim().toLowerCase();
-  return (
-    !normalized ||
-    normalized.startsWith('#') ||
-    normalized.startsWith('data:') ||
-    normalized.startsWith('blob:') ||
-    normalized.startsWith('mailto:') ||
-    normalized.startsWith('tel:') ||
-    normalized.startsWith('javascript:')
-  );
 }
